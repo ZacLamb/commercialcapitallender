@@ -233,14 +233,39 @@ function start(app, adminKey) {
   const render = (msg, ok) => {
     const a = activeToken();
     const left = a ? (a.i.exp - Date.now()) / 864e5 : null;
-    const status = !a ? "No token on file" : left <= 0 ? "Token EXPIRED - syncing is paused" : `Token valid for about ${left.toFixed(1)} more days`;
-    return `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Janover sync</title>
-<body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:0 16px;color:#111">
-<h2>Janover to GHL sync</h2><p><b>${esc(status)}</b></p>${msg ? `<p style="padding:10px;border-radius:6px;background:${ok ? "#e6f7ec" : "#fdecea"}">${esc(msg)}</p>` : ""}
-<ol><li>Log in to Janover Pro (app.pro.janover.co) in Chrome.</li><li>Press Cmd+Option+J (Mac) or Ctrl+Shift+J (Windows) to open the Console.</li>
-<li>Type <code>copy(localStorage.jpro_access_token)</code> and press Enter.</li><li>Paste below with Cmd+V / Ctrl+V and click Save.</li></ol>
-<form method=post><textarea name=token rows=5 style="width:100%" placeholder="Paste the token here" required></textarea><br><br>
-<button style="padding:10px 18px;font-size:16px">Save</button></form></body>`;
+    const state = !a || left <= 0 ? "bad" : left < 1 ? "warn" : "ok";
+    const label = !a ? "No token on file" : left <= 0 ? "Token expired - syncing is paused" : left < 1 ? "Expires in under a day - refresh now" : `Token valid for ${left.toFixed(1)} more days`;
+    const pct = a ? Math.max(0, Math.min(100, (left / 7) * 100)) : 0;
+    const col = { ok: "#00E5B0", warn: "#FFB84D", bad: "#FF6B6B" }[state];
+    return `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Fundara | Janover sync</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;color:#E6F0FF;background:radial-gradient(900px 500px at 15% -10%,rgba(58,160,255,.22),transparent 60%),radial-gradient(700px 420px at 100% 0,rgba(0,229,176,.14),transparent 55%),#0B0F1A}
+.wrap{max-width:620px;margin:0 auto;padding:40px 20px 60px}.brand{display:flex;align-items:center;gap:10px;margin-bottom:28px;font-weight:700;letter-spacing:.3px;font-size:20px}
+.dot{width:12px;height:12px;border-radius:4px;background:linear-gradient(135deg,#3AA0FF,#00E5B0);box-shadow:0 0 18px rgba(58,160,255,.7)}.brand small{color:#7F93B2;font-weight:500;margin-left:auto;font-size:13px}
+.card{background:rgba(18,26,44,.82);border:1px solid rgba(120,160,220,.18);border-radius:16px;padding:26px;box-shadow:0 20px 60px rgba(0,0,0,.45);backdrop-filter:blur(6px)}
+h1{font-size:26px;margin:0 0 4px;line-height:1.2}.sub{color:#9FB3D1;margin:0 0 22px}
+.status{border:1px solid rgba(120,160,220,.18);border-radius:12px;padding:14px 16px;margin-bottom:22px;background:rgba(11,15,26,.6)}
+.pill{display:flex;align-items:center;gap:10px;font-weight:600;color:${col}}.pill i{width:9px;height:9px;border-radius:50%;background:${col};box-shadow:0 0 12px ${col}}
+.bar{height:6px;border-radius:6px;background:rgba(120,160,220,.15);margin-top:12px;overflow:hidden}.bar b{display:block;height:100%;width:${pct}%;background:linear-gradient(90deg,#3AA0FF,${col});border-radius:6px}
+.msg{padding:12px 14px;border-radius:10px;margin-bottom:20px;font-weight:500;border:1px solid ${ok ? "rgba(0,229,176,.4)" : "rgba(255,107,107,.45)"};background:${ok ? "rgba(0,229,176,.1)" : "rgba(255,107,107,.1)"}}
+ol{list-style:none;counter-reset:s;padding:0;margin:0 0 22px}li{counter-increment:s;position:relative;padding:4px 0 14px 44px;color:#C9D8F0}
+li:before{content:counter(s);position:absolute;left:0;top:0;width:30px;height:30px;border-radius:9px;background:rgba(58,160,255,.16);border:1px solid rgba(58,160,255,.5);color:#3AA0FF;font-weight:700;display:flex;align-items:center;justify-content:center}
+code{display:inline-block;background:#070A12;border:1px solid rgba(120,160,220,.25);color:#00E5B0;padding:6px 10px;border-radius:8px;font:14px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+.cp{margin-left:6px;background:none;border:1px solid rgba(120,160,220,.35);color:#9FB3D1;border-radius:8px;padding:5px 10px;cursor:pointer;font-size:13px}.cp:hover{color:#E6F0FF;border-color:#3AA0FF}
+textarea{width:100%;background:#070A12;color:#E6F0FF;border:1px solid rgba(120,160,220,.3);border-radius:12px;padding:12px;font:13px ui-monospace,Menlo,Consolas,monospace;resize:vertical}textarea:focus{outline:none;border-color:#3AA0FF;box-shadow:0 0 0 3px rgba(58,160,255,.2)}
+.go{margin-top:14px;width:100%;border:0;border-radius:12px;padding:14px;font-size:16px;font-weight:700;color:#06121F;cursor:pointer;background:linear-gradient(135deg,#3AA0FF,#00E5B0);box-shadow:0 10px 30px rgba(58,160,255,.35)}.go:hover{filter:brightness(1.08)}
+.foot{text-align:center;color:#6B7F9E;font-size:13px;margin-top:22px}
+</style><body><div class=wrap>
+<div class=brand><span class=dot></span>Fundara<small>Secure sync access</small></div>
+<div class=card><h1>Janover &rarr; GoHighLevel sync</h1><p class=sub>Paste a fresh Janover access code once a week to keep your deals syncing.</p>
+<div class=status><div class=pill><i></i>${esc(label)}</div><div class=bar><b></b></div></div>
+${msg ? `<div class=msg>${esc(msg)}</div>` : ""}
+<ol><li>Log in to <b>Janover Pro</b> (app.pro.janover.co) in Chrome.</li>
+<li>Open the Console: <b>Cmd+Option+J</b> on Mac, <b>Ctrl+Shift+J</b> on Windows.</li>
+<li>Run this command: <code id=c>copy(localStorage.jpro_access_token)</code><button type=button class=cp onclick="navigator.clipboard.writeText(document.getElementById('c').textContent);this.textContent='Copied'">Copy</button></li>
+<li>Paste the result below and click Save.</li></ol>
+<form method=post><textarea name=token rows=4 placeholder="Paste the access code here" required></textarea><button class=go>Save and sync now</button></form></div>
+<p class=foot>We never see or store your Janover password. &middot; Powered by Fundara</p></div></body></html>`;
   };
   const authed = (req) => JV_TOKEN_KEY && req.query.key === JV_TOKEN_KEY;
   app.get("/janover-token", (req, res) => { if (!authed(req)) return res.sendStatus(404); res.send(render()); });
