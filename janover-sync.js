@@ -10,8 +10,8 @@ const {
   JANOVER_CLIENT_ID, // only needed for the (unused) password-grant path
   JANOVER_WRITE = "false",
   JANOVER_POLL_MINUTES = "30",
-  JV_PIPELINE_ID, // optional: GHL pipeline for Janover deals
-  JV_STAGE_MAP = "{}", // optional JSON: {"Draft":"<stageId>","Sent":"<stageId>","Feedback":"<stageId>","Archived":"<stageId>"}
+  JV_PIPELINE_ID, // optional override; otherwise the pipeline named "Janover Deals" is found automatically
+  JV_STAGE_MAP = "{}", // optional override JSON {"Draft":"<id>","Sent":"<id>","Closed Won":"<id>","Closed Lost":"<id>"}
   GHL_TOKEN,
   GHL_LOCATION_ID,
 } = process.env;
@@ -88,13 +88,30 @@ async function allDeals() {
 }
 
 function dealStage(d, dists) {
-  if (d.status === "draft") return "Draft";
-  if (d.status === "archived") return "Archived";
+  // Mirrors Janover's board: Draft, Sent, Closed Won, Closed Lost (archived deals are skipped upstream).
   if (d.userStatus && /won/i.test(d.userStatus)) return "Closed Won";
   if (d.userStatus && /lost/i.test(d.userStatus)) return "Closed Lost";
-  if (dists.some((x) => x.status === "FeedbackReceived")) return "Feedback";
-  if ((d.distributionInfo && d.distributionInfo.sentCount) > 0) return "Sent";
-  return "Published";
+  if (d.status === "draft") return "Draft";
+  if (dists.length > 0 || (d.distributionInfo && d.distributionInfo.sentCount) > 0) return "Sent";
+  return "Draft";
+}
+
+// Resolve the "Janover Deals" pipeline, its stages and the JV custom fields by name/key (cached).
+let cfg = null;
+async function pipelineCfg() {
+  if (cfg) return cfg;
+  const out = { pipelineId: JV_PIPELINE_ID || null, stages: { ...stageMap }, fields: {} };
+  if (!out.pipelineId || !Object.keys(out.stages).length) {
+    const j = await ghl(`/opportunities/pipelines?locationId=${GHL_LOCATION_ID}`);
+    const p = (j.pipelines || []).find((x) => /^janover deals$/i.test(x.name));
+    if (p) { out.pipelineId = out.pipelineId || p.id; for (const st of p.stages || []) out.stages[st.name] = out.stages[st.name] || st.id; }
+  }
+  try {
+    const f = await ghl(`/locations/${GHL_LOCATION_ID}/customFields?model=opportunity`);
+    for (const x of f.customFields || []) { const k = String(x.fieldKey || "").replace(/^opportunity\./, ""); if (/^jv_/.test(k)) out.fields[k] = x.id; }
+  } catch (e) { say(`custom field lookup failed: ${e.message}`); }
+  if (!out.pipelineId) say("Janover Deals pipeline not found - skipping opportunities");
+  return (cfg = out);
 }
 
 const fmt$ = (n) => (typeof n === "number" ? "$" + n.toLocaleString("en-US") : "n/a");
@@ -154,12 +171,22 @@ async function syncDeal(d) {
     if (!have.has(n.key)) await ghl(`/contacts/${contactId}/notes`, "POST", { body: `${n.key} ${n.text}` });
   }
 
-  if (JV_PIPELINE_ID && stageMap[stage]) {
-    const q = new URLSearchParams({ location_id: GHL_LOCATION_ID, contact_id: contactId, pipeline_id: JV_PIPELINE_ID });
+  const pc = await pipelineCfg();
+  if (pc.pipelineId && pc.stages[stage]) {
+    const q = new URLSearchParams({ location_id: GHL_LOCATION_ID, contact_id: contactId, pipeline_id: pc.pipelineId });
     const opp = ((await ghl(`/opportunities/search?${q}`)).opportunities || [])[0];
-    const payload = { pipelineStageId: stageMap[stage], monetaryValue: detail.loanAmount || 0, name: detail.name };
+    const cnt = (st) => String(dists.filter((x) => x.status === st).length);
+    const vals = {
+      jv_lenders_sent_to: String(dists.length),
+      jv_lenders_viewed: String(dists.filter((x) => x.status === "OfferingViewed" || x.status === "FeedbackReceived" || x.status === "Rejected").length),
+      jv_feedback_received: cnt("FeedbackReceived"),
+      jv_lenders_passed: cnt("Rejected"),
+      jv_soft_quotes: String(quotes.length),
+    };
+    const customFields = Object.entries(vals).filter(([k]) => pc.fields[k]).map(([k, v]) => ({ id: pc.fields[k], field_value: v }));
+    const payload = { pipelineStageId: pc.stages[stage], monetaryValue: detail.loanAmount || 0, name: detail.name, customFields };
     if (opp) await ghl(`/opportunities/${opp.id}`, "PUT", payload);
-    else await ghl("/opportunities/", "POST", { ...payload, locationId: GHL_LOCATION_ID, pipelineId: JV_PIPELINE_ID, contactId, status: "open" });
+    else await ghl("/opportunities/", "POST", { ...payload, locationId: GHL_LOCATION_ID, pipelineId: pc.pipelineId, contactId, status: "open" });
   }
   say(`synced ${JSON.stringify(summary)}`);
   return summary;
@@ -170,7 +197,7 @@ async function run() {
   if (running) return;
   running = true;
   try {
-    const deals = (await allDeals()).filter((d) => d.status !== "archived" || write); // archived still synced when live
+    const deals = (await allDeals()).filter((d) => d.status !== "archived");
     say(`pulled ${deals.length} deals (${write ? "LIVE" : "dry run"})`);
     for (const d of deals) {
       try { await syncDeal(d); } catch (e) { say(`ERROR deal ${d._id}: ${e.message}`); }
