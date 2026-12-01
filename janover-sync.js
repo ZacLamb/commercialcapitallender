@@ -14,7 +14,10 @@ const {
   JV_STAGE_MAP = "{}", // optional override JSON {"Draft":"<id>","Sent":"<id>","Closed Won":"<id>","Closed Lost":"<id>"}
   GHL_TOKEN,
   GHL_LOCATION_ID,
+  JV_TOKEN_KEY, // secret in the private paste-page link given to the client (never the admin key)
+  JV_TOKEN_FILE = "/data/janover-token.txt", // needs a Railway volume mounted at /data to survive redeploys
 } = process.env;
+const fs = require("fs");
 
 const AUTH0 = "https://iq3.us.auth0.com";
 const JANOVER = "https://app.pro.janover.co";
@@ -28,12 +31,24 @@ let token = null, tokenExp = 0;
 function tokenInfo(t) {
   try { const p = JSON.parse(Buffer.from(t.split(".")[1], "base64url").toString()); return { exp: p.exp * 1000 }; } catch { return null; }
 }
+// Token pasted via the private page is stored on disk; the env JANOVER_TOKEN is the fallback. Newest valid one wins.
+let memToken = null;
+function storedToken() {
+  let t = memToken;
+  try { const f = fs.readFileSync(JV_TOKEN_FILE, "utf8").trim(); if (f) t = f; } catch {}
+  return t;
+}
+function activeToken() {
+  const c = [storedToken(), JANOVER_TOKEN].filter(Boolean).map((t) => ({ t, i: tokenInfo(t) })).filter((x) => x.i);
+  c.sort((a, b) => b.i.exp - a.i.exp);
+  return c[0] || null;
+}
 async function login() {
-  if (JANOVER_TOKEN) {
-    const info = tokenInfo(JANOVER_TOKEN);
-    if (info && info.exp < Date.now()) throw new Error("JANOVER_TOKEN EXPIRED - paste a fresh one into Railway");
-    if (info && info.exp - Date.now() < 36e5 * 24) say("WARNING: JANOVER_TOKEN expires in under 24h - paste a fresh one");
-    return JANOVER_TOKEN;
+  const at = activeToken();
+  if (at) {
+    if (at.i.exp < Date.now()) throw new Error("Janover token EXPIRED - open the private token page and paste a fresh one");
+    if (at.i.exp - Date.now() < 36e5 * 24) say("WARNING: Janover token expires in under 24h - paste a fresh one");
+    return at.t;
   }
   if (token && Date.now() < tokenExp - 3600e3) return token;
   const base = {
@@ -207,11 +222,44 @@ async function run() {
 }
 
 function start(app, adminKey) {
-  if (!JANOVER_TOKEN && (!JANOVER_EMAIL || !JANOVER_PASSWORD || !JANOVER_CLIENT_ID)) { console.log("janover sync disabled (set JANOVER_TOKEN)"); return; }
+  if (!JANOVER_TOKEN && !JV_TOKEN_KEY && !activeToken() && (!JANOVER_EMAIL || !JANOVER_PASSWORD || !JANOVER_CLIENT_ID)) { console.log("janover sync disabled (set JANOVER_TOKEN or JV_TOKEN_KEY)"); return; }
   setTimeout(run, 15000);
   setInterval(run, Math.max(5, Number(JANOVER_POLL_MINUTES)) * 60e3);
-  app.get("/admin/janover", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); const i = JANOVER_TOKEN && tokenInfo(JANOVER_TOKEN); res.json({ write, tokenExpiresInHours: i ? Math.round((i.exp - Date.now()) / 36e5) : null, log }); });
+  app.get("/admin/janover", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); const a = activeToken(); res.json({ write, tokenExpiresInHours: a ? Math.round((a.i.exp - Date.now()) / 36e5) : null, log }); });
   app.post("/admin/janover/run", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); run(); res.json({ started: true }); });
+
+  // Private page for the client to paste a fresh Janover token (weekly). No Railway access needed.
+  const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const render = (msg, ok) => {
+    const a = activeToken();
+    const left = a ? (a.i.exp - Date.now()) / 864e5 : null;
+    const status = !a ? "No token on file" : left <= 0 ? "Token EXPIRED - syncing is paused" : `Token valid for about ${left.toFixed(1)} more days`;
+    return `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Janover sync</title>
+<body style="font:16px system-ui;max-width:560px;margin:40px auto;padding:0 16px;color:#111">
+<h2>Janover to GHL sync</h2><p><b>${esc(status)}</b></p>${msg ? `<p style="padding:10px;border-radius:6px;background:${ok ? "#e6f7ec" : "#fdecea"}">${esc(msg)}</p>` : ""}
+<ol><li>Log in to Janover Pro (app.pro.janover.co) in Chrome.</li><li>Press Cmd+Option+J (Mac) or Ctrl+Shift+J (Windows) to open the Console.</li>
+<li>Type <code>copy(localStorage.jpro_access_token)</code> and press Enter.</li><li>Paste below with Cmd+V / Ctrl+V and click Save.</li></ol>
+<form method=post><textarea name=token rows=5 style="width:100%" placeholder="Paste the token here" required></textarea><br><br>
+<button style="padding:10px 18px;font-size:16px">Save</button></form></body>`;
+  };
+  const authed = (req) => JV_TOKEN_KEY && req.query.key === JV_TOKEN_KEY;
+  app.get("/janover-token", (req, res) => { if (!authed(req)) return res.sendStatus(404); res.send(render()); });
+  app.post("/janover-token", async (req, res) => {
+    if (!authed(req)) return res.sendStatus(404);
+    const t = String((req.body && req.body.token) || "").trim().replace(/^Bearer\s+/i, "").replace(/^["']|["']$/g, "");
+    const i = tokenInfo(t);
+    if (!i || i.exp < Date.now()) return res.status(400).send(render("That doesn't look like a valid, unexpired token. Copy it again and retry.", false));
+    try {
+      const r = await fetch(JANOVER + "/api/deals?page=1&limit=1&dealType=cre", { headers: { Authorization: `Bearer ${t}` } });
+      if (!r.ok) return res.status(400).send(render(`Janover rejected that token (${r.status}). Log in again and copy a fresh one.`, false));
+    } catch { return res.status(502).send(render("Couldn't reach Janover to verify the token. Try again in a minute.", false)); }
+    memToken = t;
+    let saved = true;
+    try { fs.mkdirSync(require("path").dirname(JV_TOKEN_FILE), { recursive: true }); fs.writeFileSync(JV_TOKEN_FILE, t, { mode: 0o600 }); } catch (e) { saved = false; say(`token file not writable: ${e.message}`); }
+    say(`new Janover token saved via private page (valid ${((i.exp - Date.now()) / 864e5).toFixed(1)} days${saved ? "" : ", memory only"})`);
+    run();
+    res.send(render(saved ? "Saved. The sync is running with the new token." : "Saved for now, but it may need re-saving after the next restart.", true));
+  });
   console.log(`janover sync enabled (${write ? "LIVE" : "dry run"}, every ${JANOVER_POLL_MINUTES} min)`);
 }
 
