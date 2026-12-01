@@ -126,17 +126,25 @@ async function syncDeal(d) {
   }
   quotes.forEach((q, i) => notes.push({ key: `[JV:${d._id}:sq:${q._id || i}]`, text: `Soft quote received on "${detail.name}"` }));
 
-  const summary = { deal: detail.name, stage, contact: c.email || c.phone || null, lenders: dists.length, notes: notes.length };
+  const summary = { deal: detail.name, stage, lenders: dists.length, notes: notes.length };
   if (!write) { say(`DRY RUN ${JSON.stringify(summary)}`); return summary; }
-  if (!c.email && !c.phone) { say(`skip "${detail.name}": no contact email/phone on deal`); return { ...summary, skipped: true }; }
-
-  const [first, ...rest] = (c.fullName || detail.name || "Janover Deal").split(" ");
-  const up = await ghl("/contacts/upsert", "POST", {
-    locationId: GHL_LOCATION_ID, email: c.email, phone: c.phone,
-    firstName: first, lastName: rest.join(" ") || undefined, companyName: detail.name,
-    source: "Janover Pro", tags,
+  // The "contact" on a Janover deal is the broker (same on every deal), so it can't identify the deal.
+  // One GHL contact per Janover deal, found by a unique tag jv-deal-<id>.
+  const dealTag = `jv-deal-${d._id}`;
+  const found = await ghl("/contacts/search", "POST", {
+    locationId: GHL_LOCATION_ID, pageLimit: 1,
+    filters: [{ field: "tags", operator: "contains", value: [dealTag] }],
   });
-  const contactId = up.contact && up.contact.id;
+  let contact = (found.contacts || [])[0];
+  const allTags = [...tags, dealTag];
+  if (contact) {
+    await ghl(`/contacts/${contact.id}`, "PUT", { companyName: detail.name, tags: [...new Set([...(contact.tags || []).filter((t) => !/^jv-stage: /i.test(t)), ...allTags])] });
+  } else {
+    const cr = await ghl("/contacts/", "POST", { locationId: GHL_LOCATION_ID, firstName: "Janover", lastName: detail.name, companyName: detail.name, source: "Janover Pro", tags: allTags });
+    contact = cr.contact;
+  }
+  const contactId = contact.id;
+  const up = { contact: { tags: contact.tags || [] } };
   // Replace stale jv-stage tags
   const stale = (up.contact.tags || []).filter((t) => /^jv-stage: /i.test(t) && t.toLowerCase() !== `jv-stage: ${stage}`.toLowerCase());
   if (stale.length) await ghl(`/contacts/${contactId}/tags`, "DELETE", { tags: stale });
