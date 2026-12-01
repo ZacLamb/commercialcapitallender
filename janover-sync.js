@@ -1,0 +1,173 @@
+// Janover Pro -> GHL sync (poller). Runs inside the same Railway service as the Lendtrack receiver.
+// Logs in to Janover (Auth0 password grant), reads deals, lender activity and soft quotes,
+// and mirrors them into GHL: contact (tags janover + jv-stage), notes on lender activity, optional opportunity.
+// DRY RUN by default. Set JANOVER_WRITE=true to actually write to GHL.
+
+const {
+  JANOVER_EMAIL,
+  JANOVER_PASSWORD,
+  JANOVER_CLIENT_ID, // Janover's public Auth0 client id
+  JANOVER_WRITE = "false",
+  JANOVER_POLL_MINUTES = "30",
+  JV_PIPELINE_ID, // optional: GHL pipeline for Janover deals
+  JV_STAGE_MAP = "{}", // optional JSON: {"Draft":"<stageId>","Sent":"<stageId>","Feedback":"<stageId>","Archived":"<stageId>"}
+  GHL_TOKEN,
+  GHL_LOCATION_ID,
+} = process.env;
+
+const AUTH0 = "https://iq3.us.auth0.com";
+const JANOVER = "https://app.pro.janover.co";
+const GHL = "https://services.leadconnectorhq.com";
+const write = JANOVER_WRITE === "true";
+const stageMap = JSON.parse(JV_STAGE_MAP);
+const log = [];
+const say = (m) => { const l = `[janover ${new Date().toISOString()}] ${m}`; console.log(l); log.unshift(l); log.length = Math.min(log.length, 200); };
+
+let token = null, tokenExp = 0;
+async function login() {
+  if (token && Date.now() < tokenExp - 3600e3) return token;
+  const base = {
+    username: JANOVER_EMAIL, password: JANOVER_PASSWORD, client_id: JANOVER_CLIENT_ID,
+    audience: "https://go.janover.co", scope: "openid profile email offline_access",
+  };
+  let r = await fetch(`${AUTH0}/oauth/token`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ grant_type: "password", ...base }),
+  });
+  if (!r.ok) {
+    r = await fetch(`${AUTH0}/oauth/token`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_type: "http://auth0.com/oauth/grant-type/password-realm", realm: "Username-Password-Authentication", ...base }),
+    });
+  }
+  if (!r.ok) throw new Error(`Janover login failed: ${r.status} ${(await r.text()).slice(0, 200)}`);
+  const j = await r.json();
+  token = j.access_token;
+  tokenExp = Date.now() + (j.expires_in || 604800) * 1000;
+  return token;
+}
+
+async function jv(path) {
+  const r = await fetch(JANOVER + path, { headers: { Authorization: `Bearer ${await login()}` } });
+  if (r.status === 401) { token = null; }
+  if (!r.ok) throw new Error(`Janover GET ${path} -> ${r.status}`);
+  return r.json();
+}
+
+async function ghl(path, method = "GET", body) {
+  const r = await fetch(GHL + path, {
+    method,
+    headers: { Authorization: `Bearer ${GHL_TOKEN}`, Version: "2021-07-28", "Content-Type": "application/json", Accept: "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await r.text();
+  let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  if (!r.ok) throw new Error(`GHL ${method} ${path} -> ${r.status} ${text.slice(0, 300)}`);
+  return json;
+}
+
+async function allDeals() {
+  const out = []; let page = 1, pages = 1;
+  do {
+    const j = await jv(`/api/deals?page=${page}&limit=20&dealType=cre`);
+    out.push(...(j.deals || []));
+    pages = (j.pagination && j.pagination.totalPages) || 1;
+    page++;
+  } while (page <= pages);
+  return out;
+}
+
+function dealStage(d, dists) {
+  if (d.status === "draft") return "Draft";
+  if (d.status === "archived") return "Archived";
+  if (d.userStatus && /won/i.test(d.userStatus)) return "Closed Won";
+  if (d.userStatus && /lost/i.test(d.userStatus)) return "Closed Lost";
+  if (dists.some((x) => x.status === "FeedbackReceived")) return "Feedback";
+  if ((d.distributionInfo && d.distributionInfo.sentCount) > 0) return "Sent";
+  return "Published";
+}
+
+const fmt$ = (n) => (typeof n === "number" ? "$" + n.toLocaleString("en-US") : "n/a");
+
+async function existingNoteKeys(contactId) {
+  const j = await ghl(`/contacts/${contactId}/notes`);
+  return new Set(((j.notes || [])).map((n) => (String(n.body || "").match(/^\[JV:[^\]]+\]/) || [])[0]).filter(Boolean));
+}
+
+async function syncDeal(d) {
+  const detail = await jv(`/api/deals/${d._id}`);
+  const dists = ((await jv(`/api/deals/${d._id}/shortlist`)).distributions || []);
+  const quotes = ((await jv(`/api/deals/${d._id}/soft-quotes`)).softQuotes || []);
+  const c = detail.contact || {};
+  const stage = dealStage(detail, dists);
+  const tags = ["janover", `jv-stage: ${stage}`];
+  const lenderName = (x) => (x.originator && x.originator.Name) || (x.lender && x.lender.Name) || "Lender";
+
+  // Notes worth recording: one per lender feedback / rejection / soft quote, plus a deal summary.
+  const notes = [];
+  notes.push({
+    key: `[JV:${d._id}:deal]`,
+    text: `Janover deal "${detail.name}" - ${fmt$(detail.loanAmount)} ${detail.loanPurpose || ""} ${detail.propertyType || ""}. Sent to ${detail.distributionInfo ? detail.distributionInfo.sentCount : 0} lenders. Janover: ${JANOVER}/deal/${d._id}/dashboard`,
+  });
+  for (const x of dists) {
+    if (x.status === "FeedbackReceived" || x.status === "Rejected") {
+      notes.push({ key: `[JV:${d._id}:${x._id}:${x.status}]`, text: `${lenderName(x)}: ${x.status === "Rejected" ? "passed on the deal" : "sent feedback"} (Janover deal "${detail.name}")` });
+    }
+  }
+  quotes.forEach((q, i) => notes.push({ key: `[JV:${d._id}:sq:${q._id || i}]`, text: `Soft quote received on "${detail.name}"` }));
+
+  const summary = { deal: detail.name, stage, contact: c.email || c.phone || null, lenders: dists.length, notes: notes.length };
+  if (!write) { say(`DRY RUN ${JSON.stringify(summary)}`); return summary; }
+  if (!c.email && !c.phone) { say(`skip "${detail.name}": no contact email/phone on deal`); return { ...summary, skipped: true }; }
+
+  const [first, ...rest] = (c.fullName || detail.name || "Janover Deal").split(" ");
+  const up = await ghl("/contacts/upsert", "POST", {
+    locationId: GHL_LOCATION_ID, email: c.email, phone: c.phone,
+    firstName: first, lastName: rest.join(" ") || undefined, companyName: detail.name,
+    source: "Janover Pro", tags,
+  });
+  const contactId = up.contact && up.contact.id;
+  // Replace stale jv-stage tags
+  const stale = (up.contact.tags || []).filter((t) => /^jv-stage: /i.test(t) && t.toLowerCase() !== `jv-stage: ${stage}`.toLowerCase());
+  if (stale.length) await ghl(`/contacts/${contactId}/tags`, "DELETE", { tags: stale });
+
+  const have = await existingNoteKeys(contactId);
+  for (const n of notes) {
+    if (!have.has(n.key)) await ghl(`/contacts/${contactId}/notes`, "POST", { body: `${n.key} ${n.text}` });
+  }
+
+  if (JV_PIPELINE_ID && stageMap[stage]) {
+    const q = new URLSearchParams({ location_id: GHL_LOCATION_ID, contact_id: contactId, pipeline_id: JV_PIPELINE_ID });
+    const opp = ((await ghl(`/opportunities/search?${q}`)).opportunities || [])[0];
+    const payload = { pipelineStageId: stageMap[stage], monetaryValue: detail.loanAmount || 0, name: detail.name };
+    if (opp) await ghl(`/opportunities/${opp.id}`, "PUT", payload);
+    else await ghl("/opportunities/", "POST", { ...payload, locationId: GHL_LOCATION_ID, pipelineId: JV_PIPELINE_ID, contactId, status: "open" });
+  }
+  say(`synced ${JSON.stringify(summary)}`);
+  return summary;
+}
+
+let running = false;
+async function run() {
+  if (running) return;
+  running = true;
+  try {
+    const deals = (await allDeals()).filter((d) => d.status !== "archived" || write); // archived still synced when live
+    say(`pulled ${deals.length} deals (${write ? "LIVE" : "dry run"})`);
+    for (const d of deals) {
+      try { await syncDeal(d); } catch (e) { say(`ERROR deal ${d._id}: ${e.message}`); }
+    }
+  } catch (e) { say(`ERROR run: ${e.message}`); }
+  finally { running = false; }
+}
+
+function start(app, adminKey) {
+  if (!JANOVER_EMAIL || !JANOVER_PASSWORD || !JANOVER_CLIENT_ID) { console.log("janover sync disabled (JANOVER_EMAIL/PASSWORD/CLIENT_ID not set)"); return; }
+  setTimeout(run, 15000);
+  setInterval(run, Math.max(5, Number(JANOVER_POLL_MINUTES)) * 60e3);
+  app.get("/admin/janover", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); res.json({ write, log }); });
+  app.post("/admin/janover/run", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); run(); res.json({ started: true }); });
+  console.log(`janover sync enabled (${write ? "LIVE" : "dry run"}, every ${JANOVER_POLL_MINUTES} min)`);
+}
+
+module.exports = { start };

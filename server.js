@@ -143,4 +143,6 @@ app.get("/admin/recent", (req, res) => {
 
 app.get("/health", (_req, res) => res.json({ ok: true, mode: GHL_TOKEN ? "sync" : "capture" }));
 
+require("./janover-sync").start(app, ADMIN_KEY);
+
 app.listen(PORT, () => console.log(`lendtrack receiver on ${PORT} (${GHL_TOKEN ? "sync" : "capture"} mode)`));
