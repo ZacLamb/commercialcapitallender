@@ -4,9 +4,10 @@
 // DRY RUN by default. Set JANOVER_WRITE=true to actually write to GHL.
 
 const {
+  JANOVER_TOKEN, // paste of localStorage.jpro_access_token from a logged-in Janover tab (lasts 7 days)
   JANOVER_EMAIL,
   JANOVER_PASSWORD,
-  JANOVER_CLIENT_ID, // Janover's public Auth0 client id
+  JANOVER_CLIENT_ID, // only needed for the (unused) password-grant path
   JANOVER_WRITE = "false",
   JANOVER_POLL_MINUTES = "30",
   JV_PIPELINE_ID, // optional: GHL pipeline for Janover deals
@@ -24,7 +25,16 @@ const log = [];
 const say = (m) => { const l = `[janover ${new Date().toISOString()}] ${m}`; console.log(l); log.unshift(l); log.length = Math.min(log.length, 200); };
 
 let token = null, tokenExp = 0;
+function tokenInfo(t) {
+  try { const p = JSON.parse(Buffer.from(t.split(".")[1], "base64url").toString()); return { exp: p.exp * 1000 }; } catch { return null; }
+}
 async function login() {
+  if (JANOVER_TOKEN) {
+    const info = tokenInfo(JANOVER_TOKEN);
+    if (info && info.exp < Date.now()) throw new Error("JANOVER_TOKEN EXPIRED - paste a fresh one into Railway");
+    if (info && info.exp - Date.now() < 36e5 * 24) say("WARNING: JANOVER_TOKEN expires in under 24h - paste a fresh one");
+    return JANOVER_TOKEN;
+  }
   if (token && Date.now() < tokenExp - 3600e3) return token;
   const base = {
     username: JANOVER_EMAIL, password: JANOVER_PASSWORD, client_id: JANOVER_CLIENT_ID,
@@ -162,10 +172,10 @@ async function run() {
 }
 
 function start(app, adminKey) {
-  if (!JANOVER_EMAIL || !JANOVER_PASSWORD || !JANOVER_CLIENT_ID) { console.log("janover sync disabled (JANOVER_EMAIL/PASSWORD/CLIENT_ID not set)"); return; }
+  if (!JANOVER_TOKEN && (!JANOVER_EMAIL || !JANOVER_PASSWORD || !JANOVER_CLIENT_ID)) { console.log("janover sync disabled (set JANOVER_TOKEN)"); return; }
   setTimeout(run, 15000);
   setInterval(run, Math.max(5, Number(JANOVER_POLL_MINUTES)) * 60e3);
-  app.get("/admin/janover", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); res.json({ write, log }); });
+  app.get("/admin/janover", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); const i = JANOVER_TOKEN && tokenInfo(JANOVER_TOKEN); res.json({ write, tokenExpiresInHours: i ? Math.round((i.exp - Date.now()) / 36e5) : null, log }); });
   app.post("/admin/janover/run", (req, res) => { if (!adminKey || req.query.key !== adminKey) return res.sendStatus(404); run(); res.json({ started: true }); });
   console.log(`janover sync enabled (${write ? "LIVE" : "dry run"}, every ${JANOVER_POLL_MINUTES} min)`);
 }
