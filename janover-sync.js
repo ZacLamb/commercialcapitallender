@@ -18,6 +18,7 @@ const {
   JV_TOKEN_FILE = "/data/janover-token.txt", // needs a Railway volume mounted at /data to survive redeploys
 } = process.env;
 const fs = require("fs");
+const JV_LINK = process.env.JV_LINK === "true"; // false = preview only: log which borrower each deal would link to, change nothing
 
 const AUTH0 = "https://iq3.us.auth0.com";
 const JANOVER = "https://app.pro.janover.co";
@@ -136,6 +137,51 @@ async function existingNoteKeys(contactId) {
   return new Set(((j.notes || [])).map((n) => (String(n.body || "").match(/^\[JV:[^\]]+\]/) || [])[0]).filter(Boolean));
 }
 
+
+// ---- Borrower linking: Janover form responses carry the dealId of the deal they became ----
+const STATE_FILE = (process.env.JV_STATE_FILE || "/data/jv-state.json");
+let state = {};
+try { state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch {}
+function saveState() { try { fs.mkdirSync(require("path").dirname(STATE_FILE), { recursive: true }); fs.writeFileSync(STATE_FILE, JSON.stringify(state)); } catch {} }
+
+let respByDeal = {}, looseResponses = [];
+async function loadResponses() {
+  respByDeal = {}; looseResponses = [];
+  let forms = [];
+  for (let p = 1; p < 20; p++) {
+    const f = await jv(`/api/forms?page=${p}&limit=50`);
+    forms = forms.concat(f.forms || []);
+    if (!(f.forms || []).length || forms.length >= ((f.pagination && f.pagination.total) || 0)) break;
+  }
+  for (const fm of forms) {
+    for (let p = 1; p < 20; p++) {
+      const r = await jv(`/api/forms/${fm._id}/responses?page=${p}&limit=50`);
+      const list = r.responses || [];
+      for (const x of list) { x._form = fm.title; if (x.dealId) respByDeal[x.dealId] = x; else looseResponses.push(x); }
+      if (list.length < 50) break;
+    }
+  }
+  say(`forms: ${forms.length}, responses linked to a deal: ${Object.keys(respByDeal).length}, without a deal: ${looseResponses.length}`);
+}
+function borrower(resp) {
+  const d = (resp && resp.data) || {};
+  const full = String(d.full_name || d.name || "").trim().replace(/\s+/g, " ");
+  const [firstName, ...rest] = full.split(" ");
+  const email = String(d.email || "").trim().toLowerCase();
+  const phone = String(d.phone || "").trim();
+  return { full, firstName: firstName || "", lastName: rest.join(" "), email, phone };
+}
+const normName = (x) => String(x || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+const STOP = new Set(["the", "and", "of", "llc", "inc", "corp", "corporation", "home", "bridge", "refinance", "loan", "financing", "project", "acquisition", "construction", "working", "capital", "equipment", "development", "other"]);
+// Deals with no form response: look for an existing GHL contact whose company/name matches the deal name (e.g. a Lendtrack lead).
+async function matchExistingContact(dealName) {
+  const toks = normName(dealName).split(" ").filter((t) => t.length > 2 && !STOP.has(t) && !/^\d/.test(t)).slice(0, 2);
+  if (toks.length < 2) return null;
+  const j = await ghl(`/contacts/?locationId=${GHL_LOCATION_ID}&query=${encodeURIComponent(toks.join(" "))}&limit=10`);
+  const hit = (j.contacts || []).filter((c) => !(c.tags || []).some((t) => /^jv-deal-/.test(t))).find((c) => toks.every((t) => normName(`${c.companyName || ""} ${c.contactName || ""}`).includes(t)));
+  return hit || null;
+}
+
 async function syncDeal(d) {
   const detail = await jv(`/api/deals/${d._id}`);
   const dists = ((await jv(`/api/deals/${d._id}/shortlist`)).distributions || []);
@@ -158,28 +204,47 @@ async function syncDeal(d) {
   }
   quotes.forEach((q, i) => notes.push({ key: `[JV:${d._id}:sq:${q._id || i}]`, text: `Soft quote received on "${detail.name}"` }));
 
-  const summary = { deal: detail.name, stage, lenders: dists.length, notes: notes.length };
+  const resp = respByDeal[d._id];
+  const bw = resp ? borrower(resp) : null;
+  let plan = "placeholder contact (no form response linked in Janover)";
+  let match = null;
+  if (bw && (bw.email || bw.phone)) plan = `form submitter ${bw.firstName} ${bw.lastName}`.trim();
+  else if (!resp) { try { match = await matchExistingContact(detail.name); } catch {} if (match) plan = `existing GHL contact ${match.contactName || match.companyName}`; }
+  const summary = { deal: detail.name, stage, lenders: dists.length, notes: notes.length, link: plan };
   if (!write) { say(`DRY RUN ${JSON.stringify(summary)}`); return summary; }
-  // The "contact" on a Janover deal is the broker (same on every deal), so it can't identify the deal.
-  // One GHL contact per Janover deal, found by a unique tag jv-deal-<id>.
   const dealTag = `jv-deal-${d._id}`;
-  const found = await ghl("/contacts/search", "POST", {
-    locationId: GHL_LOCATION_ID, pageLimit: 1,
-    filters: [{ field: "tags", operator: "contains", value: [dealTag] }],
-  });
-  let contact = (found.contacts || [])[0];
+  const found = await ghl("/contacts/search", "POST", { locationId: GHL_LOCATION_ID, pageLimit: 1, filters: [{ field: "tags", operator: "contains", value: [dealTag] }] });
+  let contact = (state[d._id] && state[d._id].contactId && { id: state[d._id].contactId, tags: [] }) || (found.contacts || [])[0];
+  if (contact && contact.id && !contact.firstName) { try { contact = (await ghl(`/contacts/${contact.id}`)).contact || contact; } catch {} }
   const allTags = [...tags, dealTag];
+  const mergeTags = (c) => [...new Set([...(c.tags || []).filter((t) => !/^jv-stage: /i.test(t)), ...allTags])];
+  if (JV_LINK && bw && (bw.email || bw.phone)) {
+    const fields = { firstName: bw.firstName, lastName: bw.lastName, email: bw.email || undefined, phone: bw.phone || undefined };
+    if (contact && /^janover$/i.test(String(contact.firstName || ""))) {
+      // Our placeholder: turn it into the borrower in place, so its opportunity follows.
+      try { await ghl(`/contacts/${contact.id}`, "PUT", { ...fields, tags: mergeTags(contact) }); }
+      catch (e) { say(`could not convert placeholder to ${bw.full} (${e.message.slice(0, 80)}); borrower may already exist, needs manual merge`); }
+    } else if (!contact) {
+      const up = await ghl("/contacts/upsert", "POST", { locationId: GHL_LOCATION_ID, ...fields, source: "Janover Form", tags: allTags });
+      contact = up.contact;
+    }
+  } else if (JV_LINK && match && !contact) {
+    await ghl(`/contacts/${match.id}`, "PUT", { tags: [...new Set([...(match.tags || []), "janover", dealTag])] });
+    contact = { ...match, tags: [...(match.tags || []), "janover", dealTag] };
+  }
   if (contact) {
-    await ghl(`/contacts/${contact.id}`, "PUT", { companyName: detail.name, tags: [...new Set([...(contact.tags || []).filter((t) => !/^jv-stage: /i.test(t)), ...allTags])] });
+    await ghl(`/contacts/${contact.id}`, "PUT", { tags: mergeTags(contact) });
   } else {
     const cr = await ghl("/contacts/", "POST", { locationId: GHL_LOCATION_ID, firstName: "Janover", lastName: detail.name, companyName: detail.name, source: "Janover Pro", tags: allTags });
     contact = cr.contact;
   }
   const contactId = contact.id;
-  const up = { contact: { tags: contact.tags || [] } };
-  // Replace stale jv-stage tags
-  const stale = (up.contact.tags || []).filter((t) => /^jv-stage: /i.test(t) && t.toLowerCase() !== `jv-stage: ${stage}`.toLowerCase());
+  state[d._id] = { ...(state[d._id] || {}), contactId }; saveState();
+  const stale = (contact.tags || []).filter((t) => /^jv-stage: /i.test(t) && t.toLowerCase() !== `jv-stage: ${stage}`.toLowerCase());
   if (stale.length) await ghl(`/contacts/${contactId}/tags`, "DELETE", { tags: stale });
+
+  // Deal details from the form go in as a note on the borrower
+  if (resp && resp.data) notes.push({ key: `[JV:${d._id}:form]`, text: `Form submission "${resp._form || ""}": loan amount ${resp.data.loan_amount || "n/a"}; purpose ${resp.data.loan_purpose || "n/a"}${resp.data.loan_needs ? "; needs " + resp.data.loan_needs : ""}${resp.data.deal_highlights ? "; highlights " + resp.data.deal_highlights : ""}` });
 
   const have = await existingNoteKeys(contactId);
   for (const n of notes) {
@@ -189,7 +254,8 @@ async function syncDeal(d) {
   const pc = await pipelineCfg();
   if (pc.pipelineId && pc.stages[stage]) {
     const q = new URLSearchParams({ location_id: GHL_LOCATION_ID, contact_id: contactId, pipeline_id: pc.pipelineId });
-    const opp = ((await ghl(`/opportunities/search?${q}`)).opportunities || [])[0];
+    const opps = (await ghl(`/opportunities/search?${q}`)).opportunities || [];
+    const opp = opps.find((o) => o.name === detail.name) || (opps.length === 1 && !state[d._id].oppSeen ? opps[0] : null);
     const cnt = (st) => String(dists.filter((x) => x.status === st).length);
     const vals = {
       jv_lenders_sent_to: String(dists.length),
@@ -202,6 +268,7 @@ async function syncDeal(d) {
     const payload = { pipelineStageId: pc.stages[stage], monetaryValue: detail.loanAmount || 0, name: detail.name, customFields };
     if (opp) await ghl(`/opportunities/${opp.id}`, "PUT", payload);
     else await ghl("/opportunities/", "POST", { ...payload, locationId: GHL_LOCATION_ID, pipelineId: pc.pipelineId, contactId, status: "open" });
+    state[d._id].oppSeen = true; saveState();
   }
   say(`synced ${JSON.stringify(summary)}`);
   return summary;
@@ -213,9 +280,23 @@ async function run() {
   running = true;
   try {
     const deals = (await allDeals()).filter((d) => d.status !== "archived");
-    say(`pulled ${deals.length} deals (${write ? "LIVE" : "dry run"})`);
+    say(`pulled ${deals.length} deals (${write ? "LIVE" : "dry run"}, linking ${JV_LINK ? "ON" : "preview only"})`);
+    try { await loadResponses(); } catch (e) { say(`could not load form responses: ${e.message}`); }
     for (const d of deals) {
       try { await syncDeal(d); } catch (e) { say(`ERROR deal ${d._id}: ${e.message}`); }
+    }
+    for (const r of looseResponses) {
+      const bw = borrower(r);
+      if (!bw.email && !bw.phone) continue;
+      if (!(write && JV_LINK)) { say(`PREVIEW form lead without a deal: ${bw.full || "(no name)"} (${r._form || ""})`); continue; }
+      try {
+        const up = await ghl("/contacts/upsert", "POST", { locationId: GHL_LOCATION_ID, firstName: bw.firstName, lastName: bw.lastName, email: bw.email || undefined, phone: bw.phone || undefined, source: "Janover Form", tags: ["janover", "jv-form-lead"] });
+        const cid = up.contact && up.contact.id;
+        if (cid) {
+          const key = `[JV:resp:${r._id}]`;
+          if (!(await existingNoteKeys(cid)).has(key)) await ghl(`/contacts/${cid}/notes`, "POST", { body: `${key} Janover form "${r._form || ""}" submitted ${String(r.submittedAt || "").slice(0, 10)}: loan amount ${(r.data && r.data.loan_amount) || "n/a"}; purpose ${(r.data && r.data.loan_purpose) || "n/a"}` });
+        }
+      } catch (e) { say(`ERROR form lead ${r._id}: ${e.message.slice(0, 120)}`); }
     }
   } catch (e) { say(`ERROR run: ${e.message}`); }
   finally { running = false; }
