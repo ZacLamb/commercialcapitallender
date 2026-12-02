@@ -223,7 +223,23 @@ async function syncDeal(d) {
     if (contact && /^janover$/i.test(String(contact.firstName || ""))) {
       // Our placeholder: turn it into the borrower in place, so its opportunity follows.
       try { await ghl(`/contacts/${contact.id}`, "PUT", { ...fields, tags: mergeTags(contact) }); }
-      catch (e) { say(`could not convert placeholder to ${bw.full} (${e.message.slice(0, 80)}); borrower may already exist, needs manual merge`); }
+      catch (e) {
+        // Borrower already exists in GHL (matched by email/phone): move the deal onto them and retire the placeholder.
+        const old = contact;
+        const up = await ghl("/contacts/upsert", "POST", { locationId: GHL_LOCATION_ID, ...fields, source: "Janover Form", tags: allTags });
+        const real = up.contact;
+        if (!real || !real.id || real.id === old.id) throw e;
+        try {
+          const pc0 = await pipelineCfg();
+          const q = new URLSearchParams({ location_id: GHL_LOCATION_ID, contact_id: old.id, pipeline_id: pc0.pipelineId });
+          const oo = ((await ghl(`/opportunities/search?${q}`)).opportunities || []).filter((o) => o.name === detail.name);
+          for (const o of oo) await ghl(`/opportunities/${o.id}`, "DELETE");
+        } catch (e2) { say(`could not remove placeholder opportunity for ${detail.name}: ${e2.message.slice(0, 80)}`); }
+        try { await ghl(`/contacts/${old.id}/tags`, "DELETE", { tags: [dealTag] }); } catch {}
+        contact = real;
+        state[d._id] = { contactId: real.id }; saveState();
+        say(`moved "${detail.name}" from placeholder to existing contact ${bw.full}`);
+      }
     } else if (!contact) {
       const up = await ghl("/contacts/upsert", "POST", { locationId: GHL_LOCATION_ID, ...fields, source: "Janover Form", tags: allTags });
       contact = up.contact;
